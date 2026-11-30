@@ -81,6 +81,15 @@ class SignalTracker:
             del self.active_signals[k]
 
 
+def reward_ratio() -> float:
+    """TARGET_REWARD_RATIO (Render setting): take-profit distance as a multiple of the stop distance.
+    Default 2 (the old fixed 1:2). Kept between 1 and 8; a bad value falls back to 2."""
+    try:
+        return max(1.0, min(float(os.getenv("TARGET_REWARD_RATIO", "2")), 8.0))
+    except (TypeError, ValueError):
+        return 2.0
+
+
 class MultiTimeframeEngine:
     """
     3-Layer Analysis:
@@ -703,13 +712,13 @@ class MultiTimeframeEngine:
                 risk_distance = target_risk_usd / (contract_size * target_lot_size)
                 if trend_direction == "BUY":
                     stop_loss = entry_price - risk_distance
-                    take_profit = entry_price + (risk_distance * 2)
+                    take_profit = entry_price + (risk_distance * reward_ratio())
                 else:
                     stop_loss = entry_price + risk_distance
-                    take_profit = entry_price - (risk_distance * 2)
+                    take_profit = entry_price - (risk_distance * reward_ratio())
                 logger.info(
                     f"{pair} FIXED-$ SIZING: risk ${target_risk_usd:.0f} / reward "
-                    f"${target_risk_usd*2:.0f} @ {target_lot_size} lot (contract={contract_size:g}) "
+                    f"${target_risk_usd*reward_ratio():.0f} @ {target_lot_size} lot (contract={contract_size:g}) "
                     f"-> SL distance {risk_distance:.5f}"
                 )
             else:

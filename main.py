@@ -36,6 +36,7 @@ from core.news_gate import NewsGate
 from core.news_breakout import evaluate as nb_evaluate
 from core.gainz_arbm import evaluate as gz_arbm_evaluate
 from core.gainz_mlsmc import evaluate as gz_mlsmc_evaluate
+from core.impulse import evaluate as impulse_evaluate
 
 logging.basicConfig(
     level=logging.INFO,
@@ -49,7 +50,7 @@ logger = logging.getLogger(__name__)
 # reads from this constant instead of its own hardcoded copy — that
 # duplication is exactly what let the Telegram footer drift several
 # versions behind the rest of the bot, repeatedly.
-APP_VERSION = "5.14.0"
+APP_VERSION = "5.17.0"
 
 redis_url = os.getenv('REDIS_PUBLIC_URL', os.getenv('REDIS_URL', 'redis://localhost:6379'))
 try:
@@ -139,7 +140,7 @@ class CloudForexEngine:
         # v5.13.0: ports of GainzAlgo indicators. ALERT-ONLY (no buttons, no execution queue);
         # each one is tracked under its own tag GAINZ_<NAME> and never mixes into the main stats.
         self.gz_enabled = os.getenv("GAINZ_ENABLED", "true").lower() == "true"
-        self.gz_strategies = [s.strip().upper() for s in os.getenv("GAINZ_STRATEGIES", "ARBM,MLSMC").split(",") if s.strip()]
+        self.gz_strategies = [s.strip().upper() for s in os.getenv("GAINZ_STRATEGIES", "ARBM,MLSMC,IMPULSE").split(",") if s.strip()]
         self.gz_assets = [a.strip() for a in os.getenv("GAINZ_ASSETS", "BTCUSD").split(",") if a.strip()]
         self.gz_tf = os.getenv("GAINZ_TIMEFRAME", "15m")
         self.gz_arbm_tp = os.getenv("GAINZ_ARBM_TP", "TP2")
@@ -147,6 +148,11 @@ class CloudForexEngine:
         self.gz_mlsmc_min_matches = int(os.getenv("GAINZ_MLSMC_MIN_MATCHES", "5"))
         self.gz_mlsmc_tp = os.getenv("GAINZ_MLSMC_TP", "2R")
         self.gz_mlsmc_stop = os.getenv("GAINZ_MLSMC_STOP", "level")
+        # v5.16.0: big-candle (impulse) detector — its own candle size and its own tracker tag
+        self.gz_tf_by_name = {"IMPULSE": os.getenv("IMPULSE_TIMEFRAME", "5m")}
+        self.gz_tags = {"IMPULSE": "BIG_CANDLE"}
+        self.impulse_params = dict(min_range_atr=float(os.getenv("IMPULSE_MIN_RANGE_ATR", "2.5")),
+                                   min_vol_mult=float(os.getenv("IMPULSE_MIN_VOL_MULT", "1.5")))
         self.gz_params = dict(
             max_age_min=float(os.getenv("GAINZ_MAX_AGE_MIN", "10")),
             min_risk_atr=float(os.getenv("GAINZ_MIN_RISK_ATR", "0.3")),
@@ -226,7 +232,7 @@ class CloudForexEngine:
                 "🌅 Morning-bird boost active\n"
                 "💓 Status summary every "
                 f"{self.summary_interval_hours:g}h\n"
-                "🆕 v5.14.0: GainzAlgo ARBM + ML Smart Money signals (alert-only) + S/R entries + Gold alerts + CPI/PPI\n"
+                "🆕 v5.17.0: bigger-target setting + big-candle detector + GainzAlgo (alert-only) + S/R entries + Gold + CPI/PPI\n"
                 f"⚙️ Version: {APP_VERSION}"
             )
             logger.info("Startup message sent")
@@ -428,21 +434,26 @@ class CloudForexEngine:
 
     async def _gz_tick(self):
         now = datetime.now(timezone.utc)
-        tf_min = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240}.get(self.gz_tf, 15)
+        tf_minutes = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240}
         for asset in self.gz_assets:
             cfg = self.assets_config.get(asset)
             if not cfg:
                 continue
             if not cfg.get("market_24_7", True) and self._is_forex_market_closed():
                 continue
-            if cfg["source"] == "deriv":
-                df = await self.data_feed.fetch_latest(pair=asset, timeframe=tf_min * 60, source="deriv", deriv_symbol=asset)
-            else:
-                df = await self.data_feed.fetch_latest(pair=asset, timeframe=self.gz_tf, source=cfg["source"])
-            if df is None or len(df) < 3:
-                continue
-            bar_key = str(df["timestamp"].iloc[-2])               # the newest COMPLETED candle
+            frames = {}                                            # one download per candle size, shared by the strategies
             for name in self.gz_strategies:
+                tf = self.gz_tf_by_name.get(name, self.gz_tf)
+                tf_min = tf_minutes.get(tf, 15)
+                if tf not in frames:
+                    if cfg["source"] == "deriv":
+                        frames[tf] = await self.data_feed.fetch_latest(pair=asset, timeframe=tf_min * 60, source="deriv", deriv_symbol=asset)
+                    else:
+                        frames[tf] = await self.data_feed.fetch_latest(pair=asset, timeframe=tf, source=cfg["source"])
+                df = frames[tf]
+                if df is None or len(df) < 3:
+                    continue
+                bar_key = str(df["timestamp"].iloc[-2])           # the newest COMPLETED candle
                 if self._gz_seen.get((name, asset)) == bar_key:
                     continue                                       # this candle was already checked
                 if name == "ARBM":
@@ -453,6 +464,8 @@ class CloudForexEngine:
                                             min_score=self.gz_mlsmc_min_score, min_matches=self.gz_mlsmc_min_matches,
                                             stop_mode=self.gz_mlsmc_stop, **self.gz_params)
                     await self._gz_mlsmc_save(asset, seeds, res.get("new_matured") or [], now, tf_min)
+                elif name == "IMPULSE":
+                    res = impulse_evaluate(df, now, timeframe_min=tf_min, **self.impulse_params, **self.gz_params)
                 else:
                     logger.warning(f"GainzAlgo: unknown strategy '{name}' in GAINZ_STRATEGIES (ignored)")
                     self._gz_seen[(name, asset)] = bar_key
@@ -461,9 +474,10 @@ class CloudForexEngine:
                     continue                                       # try again next minute
                 self._gz_seen[(name, asset)] = bar_key
                 if res["status"] == "signal":
+                    res["timeframe"] = tf
                     await self._gz_alert(name, asset, cfg, res)
                 elif res["status"] != "no_event":
-                    logger.info(f"GAINZ {name} [{asset}] signal skipped: {res['status']} (risk {res.get('risk_atr')}x ATR, age {res.get('age_min')} min)")
+                    logger.info(f"{name} [{asset}] signal skipped: {res['status']} (risk {res.get('risk_atr')}x ATR, age {res.get('age_min')} min)")
 
     async def _gz_mlsmc_load(self, asset):
         """Saved memory of past structure breaks (see core/gainz_mlsmc.py). Works without Redis, just with less memory."""
@@ -501,9 +515,9 @@ class CloudForexEngine:
         await self.outcome_tracker.record_signal({
             "asset": asset, "display_name": display, "signal": res["direction"],
             "entry_price": res["entry"], "stop_loss": res["sl"], "take_profit": res["tp"],
-            "confidence": 0.0, "is_early": False, "setup": f"GAINZ_{name}",
+            "confidence": 0.0, "is_early": False, "setup": self.gz_tags.get(name, f"GAINZ_{name}"),
             "timestamp": datetime.utcnow().isoformat(),
-            "context": {"strategy": name, "timeframe": self.gz_tf, "tp_pick": res["tp_pick"], "risk_atr": res["risk_atr"], **res.get("context", {})},
+            "context": {"strategy": name, "timeframe": res.get("timeframe", self.gz_tf), "tp_pick": res["tp_pick"], "risk_atr": res["risk_atr"], **res.get("context", {})},
         })
         logger.info(f"GAINZ {name} [{asset}] {res['direction']} recorded (alert-only)")
         if telegram_allows(asset):
@@ -513,12 +527,14 @@ class CloudForexEngine:
         def px(v):
             return f"{v:,.2f}" if v >= 100 else f"{v:,.5f}"
         side = "🟢 BUY" if res["direction"] == "BUY" else "🔴 SELL"
-        title = {"ARBM": "ARBM (regression breakout)", "MLSMC": "ML Smart Money (structure + memory)"}.get(name, name)
+        title = {"ARBM": "ARBM (regression breakout)", "MLSMC": "ML Smart Money (structure + memory)", "IMPULSE": "BIG CANDLE (impulse)"}.get(name, name)
+        head = "🧠 GAINZALGO " if name in ("ARBM", "MLSMC") else "💥 "
+        tag = self.gz_tags.get(name, f"GAINZ_{name}")
         return (
-            f"🧠 GAINZALGO {title} — ALERT ONLY\n"
+            f"{head}{title} — ALERT ONLY\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🧪 Tracking it first — not tradeable yet\n"
-            f"📊 {display} {side} ({self.gz_tf})\n"
+            f"📊 {display} {side} ({res.get('timeframe', self.gz_tf)})\n"
             f"🎯 Entry ≈ {px(res['entry'])}\n"
             f"🛑 SL: {px(res['sl'])}  ({res.get('sl_note', 'the indicator' + chr(39) + 's own stop')})\n"
             f"💰 TP: {px(res['tp'])}  ({res['tp_pick']})\n"
@@ -526,7 +542,7 @@ class CloudForexEngine:
             + "\n".join(res["lines"]) + "\n"
             f"Stop is {res['risk_atr']}x ATR away\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🤖 AI Bot v{APP_VERSION} | stats: /api/stats?setup=GAINZ_{name}"
+            f"🤖 AI Bot v{APP_VERSION} | stats: /api/stats?setup={tag}"
         )
 
     async def _summary_heartbeat_loop(self):
@@ -1272,7 +1288,16 @@ async def get_stats(asset: str = None, since: str = None, breakdown: bool = Fals
         raise HTTPException(status_code=503, detail="Engine not initialized")
     if not redis_client:
         raise HTTPException(status_code=503, detail="Redis not available — stats require Redis")
-    return await engine.outcome_tracker.get_stats(asset=asset, since=since, breakdown=breakdown, setup=setup)
+    # v5.15.0: STATS_DEFAULT_SINCE (a date such as 2026-11-20, set on Render) makes every stats
+    # page start from that date automatically. ?since=all ignores it and shows everything.
+    if since is None:
+        since = os.getenv("STATS_DEFAULT_SINCE", "").strip() or None
+    elif str(since).strip().lower() == "all":
+        since = None
+    result = await engine.outcome_tracker.get_stats(asset=asset, since=since, breakdown=breakdown, setup=setup)
+    if isinstance(result, dict):
+        result["counting_since"] = since or "the very beginning"
+    return result
 
 
 if __name__ == "__main__":

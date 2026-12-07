@@ -28,7 +28,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
 from core.data_feed import DataFeedManager
-from core.multi_timeframe import MultiTimeframeEngine
+from core.multi_timeframe import MultiTimeframeEngine, reward_ratio
 from core.filters import FilterManager
 from core.notifications import NotificationManager, SignalAlert, telegram_allows
 from core.outcome_tracker import OutcomeTracker
@@ -37,6 +37,7 @@ from core.news_breakout import evaluate as nb_evaluate
 from core.gainz_arbm import evaluate as gz_arbm_evaluate
 from core.gainz_mlsmc import evaluate as gz_mlsmc_evaluate
 from core.impulse import evaluate as impulse_evaluate
+from core.trade_money import money_for, money_lines, result_lines, parse_specs
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,7 +51,7 @@ logger = logging.getLogger(__name__)
 # reads from this constant instead of its own hardcoded copy — that
 # duplication is exactly what let the Telegram footer drift several
 # versions behind the rest of the bot, repeatedly.
-APP_VERSION = "5.17.0"
+APP_VERSION = "5.19.0"
 
 redis_url = os.getenv('REDIS_PUBLIC_URL', os.getenv('REDIS_URL', 'redis://localhost:6379'))
 try:
@@ -123,6 +124,9 @@ class CloudForexEngine:
         self.mtf_engine = MultiTimeframeEngine()
         self.outcome_tracker = OutcomeTracker(redis_client)
         self.news_gate = NewsGate(redis_client)
+        # v5.19.0: what the EA reports about each account (balance, risk %, broker contract specs) -> real $ amounts on alerts
+        self.account_snapshots = {}
+        self._snap_saved = {}
         # v5.10.0: post-news breakout setup. ALERT-ONLY by design — there is no code path from
         # here to the execution queue. Results are tracked under their own setup name.
         self.nb_enabled = os.getenv("NEWS_BREAKOUT_ENABLED", "true").lower() == "true"
@@ -152,7 +156,8 @@ class CloudForexEngine:
         self.gz_tf_by_name = {"IMPULSE": os.getenv("IMPULSE_TIMEFRAME", "5m")}
         self.gz_tags = {"IMPULSE": "BIG_CANDLE"}
         self.impulse_params = dict(min_range_atr=float(os.getenv("IMPULSE_MIN_RANGE_ATR", "2.5")),
-                                   min_vol_mult=float(os.getenv("IMPULSE_MIN_VOL_MULT", "1.5")))
+                                   min_vol_mult=float(os.getenv("IMPULSE_MIN_VOL_MULT", "1.5")),
+                                   tp_r=self._env_ratio("IMPULSE_TP_R", 2.0))
         self.gz_params = dict(
             max_age_min=float(os.getenv("GAINZ_MAX_AGE_MIN", "10")),
             min_risk_atr=float(os.getenv("GAINZ_MIN_RISK_ATR", "0.3")),
@@ -219,6 +224,7 @@ class CloudForexEngine:
             self.notification_manager = NotificationManager(version=APP_VERSION)
             try:
                 await self.news_gate.load_cached()
+                await self._load_account_snapshots()
                 await self.news_gate.refresh(force=True)
             except Exception as e:
                 logger.error(f"News gate startup load failed (non-fatal): {e}")
@@ -232,7 +238,7 @@ class CloudForexEngine:
                 "🌅 Morning-bird boost active\n"
                 "💓 Status summary every "
                 f"{self.summary_interval_hours:g}h\n"
-                "🆕 v5.17.0: bigger-target setting + big-candle detector + GainzAlgo (alert-only) + S/R entries + Gold + CPI/PPI\n"
+                "🆕 v5.19.0: real $ win/lose on every alert + /api/settings + bigger-target setting + big-candle detector + GainzAlgo (alert-only) + S/R entries + Gold + CPI/PPI\n"
                 f"⚙️ Version: {APP_VERSION}"
             )
             logger.info("Startup message sent")
@@ -379,6 +385,7 @@ class CloudForexEngine:
         if not await self.news_gate._first_time(f"cpi:alerted:{cl['time'].isoformat()}:{asset}", ttl=3 * 86400):
             return                                            # already alerted for this release (e.g. after a restart)
         display = cfg.get("display_name", asset)
+        money_txt, money = self._money(asset, res["entry"], res["sl"], res["tp"])
         await self.outcome_tracker.record_signal({
             "asset": asset, "display_name": display, "signal": res["direction"],
             "entry_price": res["entry"], "stop_loss": res["sl"], "take_profit": res["tp"],
@@ -386,18 +393,18 @@ class CloudForexEngine:
             "timestamp": datetime.utcnow().isoformat(),
             "context": {"event": cl["title"], "range_atr": res["range_atr"], "first_move": res["first_move"],
                         "with_first_move": res["with_first_move"], "range_high": res["range_high"],
-                        "range_low": res["range_low"], "atr_5m": res["atr"], "level": res["level"]},
+                        "range_low": res["range_low"], "atr_5m": res["atr"], "level": res["level"], "money": money},
         })
         logger.info(f"POST-NEWS [{asset}] {res['direction']} breakout recorded (alert-only) | {cl['title']}")
         if telegram_allows(asset):                            # same Telegram allow-list as everything else
-            await self.notification_manager.send_test_message(self._nb_text(display, cl, res))
+            await self.notification_manager.send_test_message(self._nb_text(display, cl, res, money_txt))
 
     @staticmethod
     def _nb_setup(keyword: str) -> str:
         """One tag per keyword: CPI -> CPI_BREAKOUT, PPI -> PPI_BREAKOUT, Non-Farm -> NON_FARM_BREAKOUT."""
         return re.sub(r"[^A-Z0-9]+", "_", keyword.upper()).strip("_") + "_BREAKOUT"
 
-    def _nb_text(self, display, cl, res) -> str:
+    def _nb_text(self, display, cl, res, extra=()) -> str:
         def px(v):
             return f"{v:,.2f}" if v >= 100 else f"{v:,.5f}"
         side = "🟢 BUY" if res["direction"] == "BUY" else "🔴 SELL"
@@ -409,7 +416,7 @@ class CloudForexEngine:
             f"📊 {display} {side}\n"
             f"🎯 Entry ≈ {px(res['entry'])}\n"
             f"🛑 SL: {px(res['sl'])}  (middle of the news range)\n"
-            f"💰 TP: {px(res['tp'])}  (2R)\n"
+            f"💰 TP: {px(res['tp'])}  (2R)\n" + "".join(f"{x}\n" for x in extra) +
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"Released {cl['time']:%H:%M} UTC | range {px(res['range_low'])} – {px(res['range_high'])} ({res['range_atr']}x ATR)\n"
             f"First move was {res['first_move']}; this breakout goes {rel} it\n"
@@ -417,6 +424,54 @@ class CloudForexEngine:
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🤖 AI Bot v{APP_VERSION} | stats: /api/stats?setup={self._nb_setup(cl['keyword'])}"
         )
+
+    def _money(self, asset, entry, sl, tp):
+        """Real dollar amounts for each account the EA has reported (see core/trade_money.py): (alert lines, data to store)."""
+        try:
+            money = money_for(self.account_snapshots, asset, float(entry), float(sl), float(tp))
+            return money_lines(money, datetime.utcnow().isoformat()), money
+        except Exception as e:
+            logger.warning(f"money estimate failed for {asset}: {e}")
+            return [], {}
+
+    async def record_account_snapshot(self, account, balance, equity, risk_pct, max_mult, specs):
+        """Called on every EA poll. Kept in memory; saved to Redis when the balance changes or every 5 minutes."""
+        if account not in ("demo", "live") or not balance:
+            return
+        snap = {"balance": float(balance), "equity": float(equity) if equity else None,
+                "risk_pct": float(risk_pct) if risk_pct else None, "max_mult": float(max_mult) if max_mult else None,
+                "specs": parse_specs(specs), "ts": datetime.utcnow().isoformat()}
+        if not snap["specs"] and account in self.account_snapshots:
+            snap["specs"] = self.account_snapshots[account].get("specs", {})
+        self.account_snapshots[account] = snap
+        r = getattr(self.outcome_tracker, "redis", None)
+        last = self._snap_saved.get(account)
+        if r and (not last or last[1] != snap["balance"] or (datetime.utcnow() - last[0]).total_seconds() > 300):
+            try:
+                await r.setex(f"account:snapshot:{account}", 30 * 86400, json.dumps(snap))
+                self._snap_saved[account] = (datetime.utcnow(), snap["balance"])
+            except Exception as e:
+                logger.warning(f"couldn't save account snapshot: {e}")
+
+    async def _load_account_snapshots(self):
+        r = getattr(self.outcome_tracker, "redis", None)
+        if not r:
+            return
+        for acct in ("demo", "live"):
+            try:
+                raw = await r.get(f"account:snapshot:{acct}")
+                if raw:
+                    self.account_snapshots[acct] = json.loads(raw)
+            except Exception as e:
+                logger.warning(f"couldn't load {acct} account snapshot: {e}")
+
+    @staticmethod
+    def _env_ratio(name: str, default: float) -> float:
+        """A reward:risk setting read from Render, kept between 1 and 8; a bad or blank value falls back to the default."""
+        try:
+            return max(1.0, min(float(os.getenv(name, str(default))), 8.0))
+        except (TypeError, ValueError):
+            return default
 
     async def _gainz_loop(self):
         """v5.13.0: watches for new signals from the GainzAlgo indicator ports (ALERT-ONLY).
@@ -512,18 +567,19 @@ class CloudForexEngine:
         if not await self.news_gate._first_time(f"gainz:{name}:{asset}:{res['bar_ts']}", ttl=3 * 86400):
             return                                                 # already sent (e.g. before a restart)
         display = cfg.get("display_name", asset)
+        money_txt, money = self._money(asset, res["entry"], res["sl"], res["tp"])
         await self.outcome_tracker.record_signal({
             "asset": asset, "display_name": display, "signal": res["direction"],
             "entry_price": res["entry"], "stop_loss": res["sl"], "take_profit": res["tp"],
             "confidence": 0.0, "is_early": False, "setup": self.gz_tags.get(name, f"GAINZ_{name}"),
             "timestamp": datetime.utcnow().isoformat(),
-            "context": {"strategy": name, "timeframe": res.get("timeframe", self.gz_tf), "tp_pick": res["tp_pick"], "risk_atr": res["risk_atr"], **res.get("context", {})},
+            "context": {"strategy": name, "timeframe": res.get("timeframe", self.gz_tf), "tp_pick": res["tp_pick"], "risk_atr": res["risk_atr"], **res.get("context", {}), "money": money},
         })
         logger.info(f"GAINZ {name} [{asset}] {res['direction']} recorded (alert-only)")
         if telegram_allows(asset):
-            await self.notification_manager.send_test_message(self._gz_text(name, display, res))
+            await self.notification_manager.send_test_message(self._gz_text(name, display, res, money_txt))
 
-    def _gz_text(self, name, display, res) -> str:
+    def _gz_text(self, name, display, res, extra=()) -> str:
         def px(v):
             return f"{v:,.2f}" if v >= 100 else f"{v:,.5f}"
         side = "🟢 BUY" if res["direction"] == "BUY" else "🔴 SELL"
@@ -537,7 +593,7 @@ class CloudForexEngine:
             f"📊 {display} {side} ({res.get('timeframe', self.gz_tf)})\n"
             f"🎯 Entry ≈ {px(res['entry'])}\n"
             f"🛑 SL: {px(res['sl'])}  ({res.get('sl_note', 'the indicator' + chr(39) + 's own stop')})\n"
-            f"💰 TP: {px(res['tp'])}  ({res['tp_pick']})\n"
+            f"💰 TP: {px(res['tp'])}  ({res['tp_pick']})\n" + "".join(f"{x}\n" for x in extra) +
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
             + "\n".join(res["lines"]) + "\n"
             f"Stop is {res['risk_atr']}x ATR away\n"
@@ -584,6 +640,7 @@ class CloudForexEngine:
 
         lines.append("━━━━━━━━━━━━━━━━━━━")
         lines.append(self.news_gate.summary_line())
+        lines.append(f"🎯 Main-signal target: 1:{reward_ratio():g} | stop ${os.getenv('TARGET_RISK_USD', '50')} @ {os.getenv('TARGET_LOT_SIZE', '0.5')} lot")
         lines.append(f"🌅 Morning boost: {'ACTIVE' if morning else 'off'} "
                      f"({self.morning_start_utc}:00-{self.morning_end_utc}:00 UTC)")
         lines.append(f"⏱️ Check cycle: {self._current_check_interval()}s | Summary every {self.summary_interval_hours:g}h")
@@ -742,6 +799,8 @@ class CloudForexEngine:
             signal_timestamp_iso = signal_timestamp.isoformat()
             signal_id = f"{asset}_{signal_timestamp_iso}"
 
+            _money_lines, _money = self._money(asset, result["entry_price"], result["stop_loss"], result["take_profit"])
+
             alert = SignalAlert(
                 pair=display_name,
                 signal=signal_type,
@@ -756,7 +815,7 @@ class CloudForexEngine:
                 confluence_score=result["confidence"],
                 layers=result.get("layers", {}),
                 signal_id=signal_id,
-                extra_lines=self._context_lines(result.get("context", {}), signal_type)
+                extra_lines=_money_lines + self._context_lines(result.get("context", {}), signal_type)
             )
 
             await self.notification_manager.send_telegram_alert(alert)
@@ -779,7 +838,7 @@ class CloudForexEngine:
                 "adx": result.get("adx"),
                 "layers": result.get("layers", {}),
                 "setup_hash": result.get("setup_hash"),
-                "context": result.get("context", {})
+                "context": {**result.get("context", {}), "money": _money}
             }
 
             if redis_client:
@@ -856,6 +915,7 @@ class CloudForexEngine:
                 setup_line = f"🏷 {_setup.replace('_BREAKOUT', '').replace('_', ' ')} post-news breakout (alert-only, tracking)\n"
             else:
                 setup_line = f"🏷 {_setup.replace('_', ' ')} (alert-only, tracking)\n"
+            money_txt = "".join(f"{x}\n" for x in result_lines((record.get("context") or {}).get("money"), status))
             msg = (
                 f"{emoji} SIGNAL RESOLVED\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -863,6 +923,7 @@ class CloudForexEngine:
                 f"{setup_line}"
                 f"Entry: {record['entry_price']:,.5f}\n"
                 f"{result_line}\n"
+                f"{money_txt}"
                 f"Opened: {record['opened_at'][11:16]} UTC | "
                 f"Closed: {record['closed_at'][11:16]} UTC\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1154,7 +1215,7 @@ async def telegram_webhook(request: Request):
 
 
 @app.get("/api/pending_trade")
-async def get_pending_trade(account: str = "demo"):
+async def get_pending_trade(account: str = "demo", balance: float = None, equity: float = None, risk_pct: float = None, max_mult: float = None, specs: str = None):
     """
     Polled by the MQL5 EA (via WebRequest) every few seconds. Pops and
     returns the oldest queued, accepted trade for this account — or an
@@ -1174,6 +1235,10 @@ async def get_pending_trade(account: str = "demo"):
     multiple stale entries in case several piled up while nothing was
     polling.
     """
+    _eng0 = app_state.get('engine')
+    if _eng0 is not None and balance:                       # v5.19.0: remember the account so alerts can show real $ amounts
+        await _eng0.record_account_snapshot(account, balance, equity, risk_pct, max_mult, specs)
+
     if not redis_client:
         raise HTTPException(status_code=503, detail="Redis not available")
 
@@ -1243,6 +1308,16 @@ async def trade_executed(request: Request):
         risk_pct = (float(risk_usd) / float(balance) * 100) if float(balance) > 0 else 0
         risk_line = f"💵 Risked: ${float(risk_usd):.2f} ({risk_pct:.1f}% of ${float(balance):.2f} balance)\n"
 
+    if risk_usd and status == "success" and redis_client:
+        try:
+            rec = json.loads(await redis_client.get(f"outcome:{signal_id}") or "{}")
+            sl_d = abs(float(rec["entry_price"]) - float(rec["stop_loss"]))
+            tp_d = abs(float(rec["take_profit"]) - float(rec["entry_price"]))
+            if sl_d > 0:
+                risk_line += f"🎯 If TP hits: +${float(risk_usd) * tp_d / sl_d:,.2f} | if SL hits: −${float(risk_usd):,.2f}\n"
+        except Exception:
+            pass
+
     if status == "success":
         msg = (f"🤝 TRADE EXECUTED\n━━━━━━━━━━━━━━━━━━━━━━━\n"
                f"📊 {asset} {direction} | Account: {account}\n"
@@ -1261,6 +1336,31 @@ async def trade_executed(request: Request):
     if engine and engine.notification_manager:
         await engine.notification_manager.send_test_message(msg)
     return {"ok": True}
+
+
+@app.get("/api/settings")
+async def get_settings():
+    """What the bot is ACTUALLY running with, read from Render's environment. Open it in a browser
+    after changing a setting to confirm it took effect (blank or missing = the default shown)."""
+    def g(name, default):
+        v = (os.getenv(name) or "").strip()
+        return v if v else default
+    _eng = app_state.get('engine')
+    _snaps = {a: {"balance": v.get("balance"), "risk_pct": v.get("risk_pct"), "reported_at_utc": v.get("ts"), "symbols": sorted((v.get("specs") or {}).keys())}
+              for a, v in (getattr(_eng, "account_snapshots", {}) or {}).items()}
+    return {
+        "version": APP_VERSION,
+        "accounts_reported_by_ea": _snaps or "none yet — attach the v1.30 EA (it sends balance + broker specs with every poll)",
+        "main_signals": {"reward_ratio_in_use": reward_ratio(), "TARGET_REWARD_RATIO_as_typed": os.getenv("TARGET_REWARD_RATIO"),
+                         "stop_risk_usd": g("TARGET_RISK_USD", "50"), "lot_for_sizing": g("TARGET_LOT_SIZE", "0.5"),
+                         "fixed_dollar_mode": g("FIXED_DOLLAR_RISK_MODE", "true"), "require_sr_entry": g("REQUIRE_SR_ENTRY", "true"),
+                         "sr_entry_max_atr": g("SR_ENTRY_MAX_ATR", "0.5")},
+        "alert_only_strategies": {"GAINZ_STRATEGIES": g("GAINZ_STRATEGIES", "ARBM,MLSMC,IMPULSE"), "GAINZ_ASSETS": g("GAINZ_ASSETS", "BTCUSD"),
+                                  "IMPULSE_TP_R_in_use": CloudForexEngine._env_ratio("IMPULSE_TP_R", 2.0), "IMPULSE_TIMEFRAME": g("IMPULSE_TIMEFRAME", "5m"),
+                                  "NEWS_BREAKOUT_KEYWORDS": g("NEWS_BREAKOUT_KEYWORDS", "CPI")},
+        "general": {"TELEGRAM_ALERT_ASSETS": g("TELEGRAM_ALERT_ASSETS", "BTC,XAU"), "STATS_DEFAULT_SINCE": g("STATS_DEFAULT_SINCE", "(not set — counts everything)"),
+                    "NEWS_GATE_ENABLED": g("NEWS_GATE_ENABLED", "true"), "LIVE_TRADING_ENABLED": g("LIVE_TRADING_ENABLED", "false")},
+    }
 
 
 @app.get("/api/news_status")

@@ -218,7 +218,7 @@ class NotificationManager:
                 _ratio = max(1.0, min(float(os.getenv("TARGET_REWARD_RATIO", "2")), 8.0))
             except (TypeError, ValueError):
                 _ratio = 2.0
-            lines.append(f"💵 Sized for: ${target_risk} risk / ${float(target_risk)*_ratio:.0f} reward @ {target_lot} lot (1:{_ratio:g})")
+            lines.append(f"📐 Reference sizing: ${target_risk} risk / ${float(target_risk)*_ratio:.0f} reward @ {target_lot} lot (1:{_ratio:g})")
 
         for extra in alert.extra_lines:
             lines.append(esc(extra))
